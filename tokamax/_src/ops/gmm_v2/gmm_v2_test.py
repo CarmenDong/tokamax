@@ -2970,6 +2970,160 @@ class GmmTest(parameterized.TestCase):
     with self.assertRaisesRegex(ValueError, "rhs shape mismatch"):
       gmm_v2.gmm_v2(lhs, rhs_wrong_k, group_sizes, transpose_rhs=False)
 
+  @parameterized.product(
+      rhs_buffer_count=[2, 3],
+      via_tile_sizes=[False, True],
+      transpose_rhs=[False, True],
+      fuse_act=[None, "silu"],
+  )
+  def test_gmm_rhs_buffer_count_on_tpu(
+      self, rhs_buffer_count, via_tile_sizes, transpose_rhs, fuse_act
+  ):
+    """Explicit rhs_buffer_count=2 and 3 match default output bit-for-bit."""
+    m_rows, in_size, out_size = 256, 256, 256
+    rhs_n = out_size * 2 if fuse_act is not None else out_size
+    gs = jnp.array([31, 0, 129, 64], dtype=jnp.int32)
+    k0, k1 = jax.random.split(jax.random.key(404), 2)
+    lhs = jax.random.normal(k0, (m_rows, in_size), dtype=jnp.bfloat16)
+    rhs_shape = (4, rhs_n, in_size) if transpose_rhs else (4, in_size, rhs_n)
+    rhs = (jax.random.normal(k1, rhs_shape, dtype=jnp.float32) * 0.1).astype(
+        jnp.bfloat16
+    )
+
+    base_tiles = gmm_v2.TileSizes(
+        tile_m=128, tile_k=256, tile_n=128, bucket_base=128
+    )
+    expected = gmm_v2.gmm_v2(
+        lhs,
+        rhs,
+        gs,
+        tile_info=base_tiles,
+        transpose_rhs=transpose_rhs,
+        fuse_act=fuse_act,
+        preferred_element_type=jnp.bfloat16,
+    )
+    if via_tile_sizes:
+      opt_tiles = gmm_v2.TileSizes(
+          tile_m=128,
+          tile_k=256,
+          tile_n=128,
+          bucket_base=128,
+          rhs_buffer_count=rhs_buffer_count,
+      )
+      actual = gmm_v2.gmm_v2(
+          lhs,
+          rhs,
+          gs,
+          tile_info=opt_tiles,
+          transpose_rhs=transpose_rhs,
+          fuse_act=fuse_act,
+          preferred_element_type=jnp.bfloat16,
+      )
+    else:
+      actual = gmm_v2.gmm_v2(
+          lhs,
+          rhs,
+          gs,
+          tile_info=base_tiles,
+          transpose_rhs=transpose_rhs,
+          fuse_act=fuse_act,
+          rhs_buffer_count=rhs_buffer_count,
+          preferred_element_type=jnp.bfloat16,
+      )
+    chex.assert_trees_all_equal(actual, expected)
+
+  def test_gmm_rhs_buffer_count_metadata_and_scope_zero_drift(self):
+    """Default configs keep zero metadata/scope drift; explicit flags emit."""
+    lhs = jnp.zeros((256, 256), dtype=jnp.bfloat16)
+    rhs = jnp.zeros((4, 256, 512), dtype=jnp.bfloat16)
+    gs = jnp.array([64, 64, 64, 64], dtype=jnp.int32)
+    off = jnp.array([0], dtype=jnp.int32)
+    tiles = gmm_v2.TileSizes(
+        tile_m=128, tile_k=256, tile_n=256, bucket_base=128
+    )
+    dummy_meta = gmm_v2.MetadataRef(
+        gm_id_to_group_id=jnp.zeros((8,), dtype=jnp.int32),
+        gm_id_to_m_offset=jnp.zeros((9,), dtype=jnp.int32),
+    )
+
+    base_cfgs = gmm_v2.make_gmm_configs(
+        lhs,
+        rhs,
+        None,
+        None,
+        None,
+        gs,
+        off,
+        tile_info=tiles,
+        vmem_limit_bytes=32 * 1024 * 1024,
+        out_dtype=jnp.dtype(jnp.bfloat16),
+        acc_dtype=None,
+        maybe_quantize_lhs=True,
+        zero_initialize=True,
+    )
+    (_, base_rhs_spec, _), _ = gmm_v2.generate_block_specs(
+        dummy_meta, base_cfgs, num_gm=jnp.int32(4)
+    )
+    self.assertIsNone(base_cfgs.rhs_buffer_count)
+    self.assertIsNone(base_cfgs.tiles.rhs_buffer_count)
+    self.assertEqual(base_rhs_spec.weight.pipeline_mode.buffer_count, 3)
+    base_meta = gmm_v2.get_metadata(base_cfgs)
+    self.assertNotIn("rhs_buffer_count", base_meta)
+    self.assertNotIn("tiles.rhs_buffer_count", base_meta)
+    base_scope = gmm_v2.get_scope_name(base_cfgs)
+    self.assertNotIn("rhsbuf", base_scope)
+
+    auto_cfgs = gmm_v2.make_gmm_configs(
+        lhs,
+        rhs,
+        None,
+        None,
+        None,
+        gs,
+        off,
+        tile_info=gmm_v2.calculate_tiling_from_request,
+        vmem_limit_bytes=32 * 1024 * 1024,
+        out_dtype=jnp.dtype(jnp.bfloat16),
+        acc_dtype=None,
+        maybe_quantize_lhs=True,
+        zero_initialize=True,
+    )
+    self.assertIsNone(auto_cfgs.rhs_buffer_count)
+    self.assertIsNone(auto_cfgs.tiles.rhs_buffer_count)
+    auto_meta = gmm_v2.get_metadata(auto_cfgs)
+    self.assertNotIn("rhs_buffer_count", auto_meta)
+    self.assertNotIn("tiles.rhs_buffer_count", auto_meta)
+    self.assertNotIn("rhsbuf", gmm_v2.get_scope_name(auto_cfgs))
+
+    opt_cfgs = gmm_v2.make_gmm_configs(
+        lhs,
+        rhs,
+        None,
+        None,
+        None,
+        gs,
+        off,
+        tile_info=tiles,
+        vmem_limit_bytes=32 * 1024 * 1024,
+        out_dtype=jnp.dtype(jnp.bfloat16),
+        acc_dtype=None,
+        maybe_quantize_lhs=True,
+        zero_initialize=True,
+        rhs_buffer_count=2,
+    )
+    (_, opt_rhs_spec, _), _ = gmm_v2.generate_block_specs(
+        dummy_meta, opt_cfgs, num_gm=jnp.int32(4)
+    )
+    self.assertEqual(opt_cfgs.rhs_buffer_count, 2)
+    self.assertEqual(opt_rhs_spec.weight.pipeline_mode.buffer_count, 2)
+    opt_meta = gmm_v2.get_metadata(opt_cfgs)
+    self.assertEqual(opt_meta.pop("rhs_buffer_count"), 2)
+    self.assertEqual(opt_meta.pop("tiles.rhs_buffer_count"), 2)
+    self.assertEqual(opt_meta, base_meta)
+    self.assertEqual(
+        gmm_v2.get_scope_name(opt_cfgs), base_scope + "-rhsbuf_2"
+    )
+
 
 _VMEM_LIMIT_BYTES = int(64 * 1024 * 1024 * 0.9)
 
@@ -3144,6 +3298,150 @@ class GmmV2CalculateTilingTest(parameterized.TestCase):
     self.assertEqual(tiles_tight.tile_m, tiles_large.tile_m)
     self.assertEqual(tiles_tight.tile_n, tiles_large.tile_n)
     self.assertEqual(tiles_tight.tile_k, tiles_large.tile_k)
+
+  @mock.patch.object(gmm_v2.pltpu, "get_tpu_info")
+  def test_rhs_buffer_count_vmem_budget(self, mock_get_tpu_info):
+    """Default keeps 3 RHS buffers; explicit rhs_buffer_count=2 saves VMEM."""
+    mock_tpu_info = mock.create_autospec(
+        gmm_v2.pltpu.TpuInfo, instance=True, spec_set=False
+    )
+    mock_tpu_info.num_lanes = 128
+    mock_tpu_info.mxu_column_size = 128
+    mock.seal(mock_tpu_info)
+    mock_get_tpu_info.return_value = mock_tpu_info
+
+    dims = gmm_v2.Dimensions(
+        size_m=128,
+        size_k=1024,
+        size_n=256,
+        size_group=1,
+        size_lhs_group=1,
+        size_lhs_sublane=8,
+    )
+    lhs_cfgs = gmm_v2.InputConfigs(
+        dtype=jnp.dtype(jnp.bfloat16),
+        quant_dtype=None,
+        has_scale=False,
+        has_bias=False,
+        quant_block_size=None,
+    )
+    rhs_cfgs = gmm_v2.InputConfigs(
+        dtype=jnp.dtype(jnp.bfloat16),
+        quant_dtype=None,
+        has_scale=False,
+        has_bias=False,
+        quant_block_size=None,
+        is_transposed=False,
+    )
+
+    tiles_large = gmm_v2.calculate_tiling(
+        dims=dims,
+        lhs_cfgs=lhs_cfgs,
+        rhs_cfgs=rhs_cfgs,
+        vmem_limit_bytes=100_000_000,
+    )
+    self.assertIsNone(tiles_large.rhs_buffer_count)
+    self.assertEqual(
+        tiles_large,
+        gmm_v2.TileSizes(
+            tile_m=tiles_large.tile_m,
+            tile_k=tiles_large.tile_k,
+            tile_n=tiles_large.tile_n,
+            bucket_base=tiles_large.bucket_base,
+            lhs_buffer_count=tiles_large.lhs_buffer_count,
+        ),
+    )
+
+    tk, tn, tm = tiles_large.tile_k, tiles_large.tile_n, tiles_large.tile_m
+    rhs_weight_size = tk * tn * 2
+    lhs_vmem = 2 * tm * tk * 2
+    acc_vmem = tm * tn * 4
+    out_vmem = 2 * tm * tn * 2
+    tight_limit = lhs_vmem + acc_vmem + out_vmem + 2 * rhs_weight_size
+
+    # Default rhs_buffer_count=None preserves 3-buffer accounting and splits K.
+    tiles_default_tight = gmm_v2.calculate_tiling(
+        dims=dims,
+        lhs_cfgs=lhs_cfgs,
+        rhs_cfgs=rhs_cfgs,
+        vmem_limit_bytes=tight_limit,
+    )
+    self.assertIsNone(tiles_default_tight.rhs_buffer_count)
+    self.assertLess(tiles_default_tight.tile_k, tk)
+
+    # Explicit rhs_buffer_count=2 fits in tight_limit without splitting tile_k.
+    tiles_tight_2 = gmm_v2.calculate_tiling(
+        dims=dims,
+        lhs_cfgs=lhs_cfgs,
+        rhs_cfgs=rhs_cfgs,
+        vmem_limit_bytes=tight_limit,
+        rhs_buffer_count=2,
+    )
+    self.assertEqual(tiles_tight_2.rhs_buffer_count, 2)
+    self.assertEqual(tiles_tight_2.tile_m, tm)
+    self.assertEqual(tiles_tight_2.tile_n, tn)
+    self.assertEqual(tiles_tight_2.tile_k, tk)
+    self.assertEqual(
+        gmm_v2.calculate_tiling_from_request(
+            gmm_v2.TilingRequest(
+                dims=dims,
+                lhs_cfgs=lhs_cfgs,
+                rhs_cfgs=rhs_cfgs,
+                vmem_limit_bytes=tight_limit,
+                rhs_buffer_count=2,
+            )
+        ),
+        tiles_tight_2,
+    )
+
+    # Explicit rhs_buffer_count=2 keeps full tile_n when size_n > 256.
+    dims_wide_n = gmm_v2.Dimensions(
+        size_m=128,
+        size_k=1024,
+        size_n=1024,
+        size_group=1,
+        size_lhs_group=1,
+        size_lhs_sublane=8,
+    )
+    wide_rhs_weight = 1024 * 1024 * 2
+    wide_limit = (
+        2 * 128 * 1024 * 2
+        + 128 * 1024 * 4
+        + 2 * 128 * 1024 * 2
+        + 2 * wide_rhs_weight
+    )
+    tiles_explicit_2 = gmm_v2.calculate_tiling(
+        dims=dims_wide_n,
+        lhs_cfgs=lhs_cfgs,
+        rhs_cfgs=rhs_cfgs,
+        vmem_limit_bytes=wide_limit,
+        rhs_buffer_count=2,
+    )
+    self.assertEqual(tiles_explicit_2.rhs_buffer_count, 2)
+    self.assertEqual(tiles_explicit_2.tile_n, 1024)
+
+  @parameterized.parameters(1, 0, -1, True, False, 2.0)
+  def test_rejects_invalid_rhs_buffer_count(self, invalid_count):
+    with self.assertRaisesRegex(
+        ValueError, "rhs_buffer_count must be None or an int >= 2"
+    ):
+      gmm_v2.TileSizes(
+          tile_m=128,
+          tile_k=256,
+          tile_n=256,
+          bucket_base=128,
+          rhs_buffer_count=invalid_count,  # pyrefly: ignore[bad-argument-type]
+      )
+    with self.assertRaisesRegex(
+        ValueError, "rhs_buffer_count must be None or an int >= 2"
+    ):
+      gmm_v2.calculate_tiling(
+          dims=_make_dims(size_m=256, size_k=256, size_n=256),
+          lhs_cfgs=_bf16_input_configs(),
+          rhs_cfgs=_bf16_input_configs(),
+          vmem_limit_bytes=_VMEM_LIMIT_BYTES,
+          rhs_buffer_count=invalid_count,  # pyrefly: ignore[bad-argument-type]
+      )
 
   @mock.patch.object(gmm_v2.pltpu, "get_tpu_info")
   def test_calculate_tiling_tpu_gen8(self, mock_get_tpu_info):

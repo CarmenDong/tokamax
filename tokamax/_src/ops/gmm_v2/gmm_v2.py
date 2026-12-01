@@ -391,13 +391,42 @@ class MetadataRef:
   gm_id_to_m_offset: jax.Array
 
 
+def _validate_rhs_buffer_count(rhs_buffer_count: int | None) -> None:
+  """Validates that `rhs_buffer_count` is `None` or an integer `>= 2`."""
+  if rhs_buffer_count is not None and (
+      isinstance(rhs_buffer_count, bool)
+      or not isinstance(rhs_buffer_count, int)
+      or rhs_buffer_count < 2
+  ):
+    raise ValueError(
+        "rhs_buffer_count must be None or an int >= 2; got"
+        f" {rhs_buffer_count!r}."
+    )
+
+
 @dataclasses.dataclass(frozen=True)
 class TileSizes:
+  """Tile sizes and VMEM pipeline buffer counts for GMM / TGMM kernels.
+
+  Attributes:
+    tile_m: Tile size along the M (token/row) dimension.
+    tile_k: Tile size along the K (contracting) dimension.
+    tile_n: Tile size along the N (output) dimension.
+    bucket_base: Row granularity of uniform M-buckets.
+    lhs_buffer_count: VMEM pipeline buffer count for LHS tiles.
+    rhs_buffer_count: Optional VMEM pipeline buffer count (`>= 2`) for RHS
+      weight tiles. `None` uses the kernel default (`3`).
+  """
+
   tile_m: int
   tile_k: int
   tile_n: int
   bucket_base: int
   lhs_buffer_count: int = 2
+  rhs_buffer_count: int | None = None
+
+  def __post_init__(self):
+    _validate_rhs_buffer_count(self.rhs_buffer_count)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -476,6 +505,16 @@ class GmmConfigs:
   fuse_act: str | None
   transpose_rhs: bool = False
   has_partial_sum: bool = False
+  rhs_buffer_count: int | None = None
+
+  @property
+  def effective_rhs_buffer_count(self) -> int:
+    """Resolved VMEM pipeline buffer count for RHS weight tiles."""
+    if self.rhs_buffer_count is not None:
+      return self.rhs_buffer_count
+    if self.tiles.rhs_buffer_count is not None:
+      return self.tiles.rhs_buffer_count
+    return 3
 
   @property
   def num_quant_blocks_per_tile_k(self) -> int:
@@ -504,6 +543,7 @@ class TilingRequest:
   fuse_act: str | None = None
   has_partial_sum: bool = False
   is_out_fused: bool = False
+  rhs_buffer_count: int | None = None
 
 
 TileFn = Callable[[TilingRequest], TileSizes]
@@ -698,17 +738,18 @@ def generate_block_specs(
     )
   lhs_block_spec = LhsRef(value=lhs_value_spec, scale=lhs_scale_spec)
 
+  rhs_buf_count = cfgs.effective_rhs_buffer_count
   if cfgs.transpose_rhs:
     rhs_weight_spec = pl.BlockSpec(
         (None, cfgs.tiles.tile_n, cfgs.tiles.tile_k),
         index_map.rhs_weight_index_map,
-        pipeline_mode=pl.Buffered(buffer_count=3),
+        pipeline_mode=pl.Buffered(buffer_count=rhs_buf_count),
     )
   else:
     rhs_weight_spec = pl.BlockSpec(
         (None, cfgs.tiles.tile_k, cfgs.tiles.tile_n),
         index_map.rhs_weight_index_map,
-        pipeline_mode=pl.Buffered(buffer_count=3),
+        pipeline_mode=pl.Buffered(buffer_count=rhs_buf_count),
     )
   rhs_scale_block_spec = rhs_bias_block_spec = partial_sum_block_spec = None
   if cfgs.rhs_cfgs.has_bias:
@@ -1599,6 +1640,7 @@ def calculate_tiling_from_request(req: TilingRequest) -> TileSizes:
       req.fuse_act,
       req.has_partial_sum,
       req.is_out_fused,
+      req.rhs_buffer_count,
   )
 
 
@@ -1610,8 +1652,11 @@ def calculate_tiling(
     fuse_act: str | None = None,
     has_partial_sum: bool = False,
     is_out_fused: bool = False,
+    rhs_buffer_count: int | None = None,
 ) -> TileSizes:
   """Calculate optimal tile sizes for GMM kernel."""
+  _validate_rhs_buffer_count(rhs_buffer_count)
+  effective_rhs_buffers = 3 if rhs_buffer_count is None else rhs_buffer_count
 
   lhs_dtype = lhs_cfgs.dtype
   rhs_dtype = rhs_cfgs.quant_dtype or rhs_cfgs.dtype
@@ -1666,7 +1711,11 @@ def calculate_tiling(
   tile_n = align_to(size_n_per_rhs, num_lanes)
 
   def _gmm_vmem_estimate(
-      tm: int, tn: int, tk: int, lhs_buffer_count: int = 2
+      tm: int,
+      tn: int,
+      tk: int,
+      lhs_buffer_count: int = 2,
+      rhs_buf_count: int = effective_rhs_buffers,
   ) -> int:
     # 1. LHS tile (double- or triple-buffered HBM load)
     lhs_tile_bytes = lhs_bits // 8
@@ -1677,7 +1726,7 @@ def calculate_tiling(
       lhs_quant_bits = jax.dtypes.itemsize_bits(lhs_cfgs.quant_dtype)  # pyrefly: ignore[bad-argument-type]
       lhs_vmem += tm * tk * (lhs_quant_bits // 8)
 
-    # 2. RHS tile (triple-buffered, includes scale and bias if present)
+    # 2. RHS tile (buffered per rhs_buf_count, includes scale and bias)
     # If fuse_act is enabled, we have both gate and up weights,
     # so RHS memory is doubled.
     rhs_weight_vmem = tk * tn * rhs_bits // 8
@@ -1689,7 +1738,7 @@ def calculate_tiling(
     if rhs_cfgs.has_bias:
       rhs_bias_vmem = tn * 4
     rhs_vmem = fuse_act_factor * (
-        3 * rhs_weight_vmem + 2 * rhs_scale_vmem + 2 * rhs_bias_vmem
+        rhs_buf_count * rhs_weight_vmem + 2 * rhs_scale_vmem + 2 * rhs_bias_vmem
     )
 
     # 3. Accumulator
@@ -1805,6 +1854,7 @@ def calculate_tiling(
       tile_n=tile_n,
       bucket_base=bucket_base,
       lhs_buffer_count=lhs_buffer_count,
+      rhs_buffer_count=rhs_buffer_count,
   )
 
 
@@ -1986,6 +2036,7 @@ def get_cost_estimate(cfgs: GmmConfigs):
 
 
 def get_scope_name(cfgs: GmmConfigs) -> str:
+  """Returns the profiling scope/kernel name for a `GmmConfigs` instance."""
   dims = cfgs.dims
   tiles = cfgs.tiles
   scope_name = (
@@ -1995,6 +2046,8 @@ def get_scope_name(cfgs: GmmConfigs) -> str:
   )
   if cfgs.transpose_rhs:
     scope_name += "-transpose_rhs"
+  if cfgs.rhs_buffer_count is not None or cfgs.effective_rhs_buffer_count != 3:
+    scope_name += f"-rhsbuf_{cfgs.effective_rhs_buffer_count}"
   return scope_name
 
 
@@ -2019,8 +2072,10 @@ def make_gmm_configs(
     lhs_quant_dtype: jnp.dtype | None = None,
     rhs_quant_dtype: jnp.dtype | None = None,
     is_out_fused: bool = False,
+    rhs_buffer_count: int | None = None,
 ):
   """Fills the GMM config for the GMM kernel."""
+  _validate_rhs_buffer_count(rhs_buffer_count)
   packing_factor = get_packing_factor(rhs.dtype, rhs_quant_dtype)
 
   dims = validate_inputs(
@@ -2125,6 +2180,8 @@ def make_gmm_configs(
 
   if isinstance(tile_info, TileSizes):
     tiles = tile_info
+    if rhs_buffer_count is not None:
+      tiles = dataclasses.replace(tiles, rhs_buffer_count=rhs_buffer_count)
   else:
     tiles = tile_info(
         TilingRequest(
@@ -2136,8 +2193,11 @@ def make_gmm_configs(
             fuse_act=fuse_act,
             has_partial_sum=partial_sum is not None,
             is_out_fused=is_out_fused,
+            rhs_buffer_count=rhs_buffer_count,
         )
     )
+    if rhs_buffer_count is not None and tiles.rhs_buffer_count is None:
+      tiles = dataclasses.replace(tiles, rhs_buffer_count=rhs_buffer_count)
 
   return GmmConfigs(
       dims=dims,
@@ -2150,6 +2210,7 @@ def make_gmm_configs(
       fuse_act=fuse_act,
       transpose_rhs=transpose_rhs,
       has_partial_sum=partial_sum is not None,
+      rhs_buffer_count=rhs_buffer_count,
   )
 
 
@@ -2177,6 +2238,7 @@ def get_metadata(cfgs: GmmConfigs) -> dict[str, str | int | float]:
         "zero_initialize",
         "fuse_act",
         "transpose_rhs",
+        "rhs_buffer_count",
     ]
 )
 def gmm_v2(
@@ -2200,6 +2262,7 @@ def gmm_v2(
     zero_initialize: bool = True,
     fuse_act: str | None = None,
     transpose_rhs: bool = False,
+    rhs_buffer_count: int | None = None,
     fusion_spec: GmmFusionSpecProtocol | None = None,
 ) -> jax.Array:
   """GMM kernel implemented with emit_pipeline.
@@ -2238,6 +2301,8 @@ def gmm_v2(
     zero_initialize: Whether to initialize unvisited output elements to zero.
     fuse_act: Activation function to fuse with GMM, None if no fusion.
     transpose_rhs: Whether to transpose rhs in-core without HBM transposition.
+    rhs_buffer_count: Optional VMEM pipeline depth (`>= 2`) for rhs weight
+      tiles. `None` uses the kernel default (`3`).
     fusion_spec: Optional `GmmFusionSpec` describing fused prologue/epilogue
       functions when invoked via `@op.fuse`.
 
@@ -2292,6 +2357,7 @@ def gmm_v2(
       lhs_quant_dtype=lhs_quant_dtype,
       rhs_quant_dtype=rhs_quant_dtype,
       is_out_fused=fusion_spec is not None and fusion_spec.is_out_fused,
+      rhs_buffer_count=rhs_buffer_count,
   )
   dims = cfgs.dims
   tiles = cfgs.tiles

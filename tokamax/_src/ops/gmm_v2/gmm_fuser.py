@@ -584,6 +584,7 @@ def _run_gmm_v2_fusible(
     zero_initialize: bool = True,
     fuse_act: str | None = None,
     transpose_rhs: bool = False,
+    rhs_buffer_count: int | None = None,
     out_fusions: fuser_adapter.OutputFusion | None = None,
 ) -> jax.Array:
   """Runs unwrapped `gmm_v2` with an optional `GmmFusionSpec`."""
@@ -620,6 +621,7 @@ def _run_gmm_v2_fusible(
       zero_initialize=zero_initialize,
       fuse_act=fuse_act,
       transpose_rhs=transpose_rhs,
+      rhs_buffer_count=rhs_buffer_count,
       fusion_spec=fusion_spec,
   )
 
@@ -647,6 +649,7 @@ def gmm_v2_fusible(
     zero_initialize: bool = True,
     fuse_act: str | None = None,
     transpose_rhs: bool = False,
+    rhs_buffer_count: int | None = None,
     out_fusions: fuser_adapter.OutputFusion | None = None,
 ) -> jax.Array:
   """Fusible GMM v2 entrypoint for `@fuser.fuse` / `@op_fusion.fuse` callers.
@@ -676,6 +679,7 @@ def gmm_v2_fusible(
     zero_initialize: Whether to zero-initialize unvisited output rows.
     fuse_act: Optional activation name fused with gate/up projection.
     transpose_rhs: Whether `rhs` is transposed in-core.
+    rhs_buffer_count: Optional VMEM pipeline buffer count (>= 2) for `rhs`.
     out_fusions: Optional output epilogue fusion from `pallas.fuser`, or None.
 
   Returns:
@@ -706,6 +710,7 @@ def gmm_v2_fusible(
         zero_initialize=zero_initialize,
         fuse_act=fuse_act,
         transpose_rhs=transpose_rhs,
+        rhs_buffer_count=rhs_buffer_count,
         out_fusions=out_fusions,
     )
 
@@ -740,6 +745,7 @@ def gmm_v2_fusible(
         zero_initialize=zero_initialize,
         fuse_act=fuse_act,
         transpose_rhs=transpose_rhs,
+        rhs_buffer_count=rhs_buffer_count,
         out_fusions=out_fusions_f,
     )
 
